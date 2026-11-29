@@ -53,7 +53,7 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken   = process.env.WHATSAPP_ACCESS_TOKEN;
   const wabaIdEnv     = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
-  const BUSINESS_ID   = '1428659239273883'; // from app-review URL
+  const BUSINESS_ID   = '1428659239273883';
 
   if (!phoneNumberId || !accessToken) {
     return res.json({ error: 'WhatsApp env vars missing' });
@@ -65,31 +65,24 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     catch (e: any) { return { fetchError: e.message }; }
   };
 
-  // 1. Phone number details + nested WABA
   const phoneData = await gql(
     `https://graph.facebook.com/v19.0/${phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status,platform_type,name_status,whatsapp_business_account{id,name}`
   ) as any;
 
-  // 2. Token debug
   const tokenDebug = await gql(
     `https://graph.facebook.com/debug_token?input_token=${accessToken}&access_token=${accessToken}`
   ) as any;
 
-  // 3. Try /me/businesses (works for some token types)
   const meBusinesses = await gql(
     `https://graph.facebook.com/v19.0/me/businesses?fields=id,name,whatsapp_business_accounts{id,name}`
   ) as any;
 
-  // 4. Query WABAs via known business_id
   const bizWabas = await gql(
     `https://graph.facebook.com/v19.0/${BUSINESS_ID}/whatsapp_business_accounts?fields=id,name`
   ) as any;
 
-  // Discover real WABA ID: phone node → business WABAs → me/businesses → env
   let realWabaId = phoneData?.whatsapp_business_account?.id;
-  if (!realWabaId || realWabaId === '987654321098765') {
-    realWabaId = bizWabas?.data?.[0]?.id;
-  }
+  if (!realWabaId || realWabaId === '987654321098765') realWabaId = bizWabas?.data?.[0]?.id;
   if (!realWabaId || realWabaId === '987654321098765') {
     for (const biz of (meBusinesses?.data || [])) {
       for (const waba of (biz.whatsapp_business_accounts?.data || [])) {
@@ -100,13 +93,9 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
   }
   if (!realWabaId) realWabaId = wabaIdEnv;
 
-  // 4. App subscriptions (shows what fields the app is subscribed to)
   const appId = tokenDebug?.data?.app_id || tokenDebug?.app_id;
-  const appSubs = appId ? await gql(
-    `https://graph.facebook.com/v19.0/${appId}/subscriptions`
-  ) : null;
+  const appSubs = appId ? await gql(`https://graph.facebook.com/v19.0/${appId}/subscriptions`) : null;
 
-  // 5. WABA data (if ID found)
   let wabaData: any = null;
   let wabaSubsData: any = null;
   if (realWabaId && realWabaId !== '987654321098765') {
@@ -116,22 +105,10 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     ]);
   }
 
-  return res.json({
-    phoneNumberId,
-    configuredWabaId: wabaIdEnv,
-    discoveredWabaId: realWabaId,
-    phoneDetails: phoneData,
-    bizWabas,
-    tokenDebug: tokenDebug?.data || tokenDebug,
-    appSubscriptions: appSubs,
-    wabaData,
-    wabaSubscribedApps: wabaSubsData,
-  });
+  return res.json({ phoneNumberId, configuredWabaId: wabaIdEnv, discoveredWabaId: realWabaId, phoneDetails: phoneData, bizWabas, tokenDebug: tokenDebug?.data || tokenDebug, appSubscriptions: appSubs, wabaData, wabaSubscribedApps: wabaSubsData });
 });
 
 // ── POST /api/cron/waba-subscribe ──────────────────────────────
-// Re-subscribes the WABA to this App to restore webhook delivery
-// Usage: POST /api/cron/waba-subscribe  body: { wabaId: "optional-override" }
 router.post('/waba-subscribe', async (req: Request, res: Response) => {
   const accessToken   = process.env.WHATSAPP_ACCESS_TOKEN;
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
@@ -142,31 +119,19 @@ router.post('/waba-subscribe', async (req: Request, res: Response) => {
 
   const hdr = { Authorization: `Bearer ${accessToken}` };
   const results: Record<string, any> = {};
-
-  // Discover WABA ID
   let wabaId = req.body?.wabaId || wabaIdEnv;
 
   if (!wabaId || wabaId === '987654321098765') {
-    // Try to discover from phone number node
     try {
-      const phoneRes = await fetch(
-        `https://graph.facebook.com/v19.0/${phoneNumberId}?fields=whatsapp_business_account{id}`,
-        { headers: hdr }
-      );
+      const phoneRes = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}?fields=whatsapp_business_account{id}`, { headers: hdr });
       const phoneData = await phoneRes.json() as any;
-      if (phoneData?.whatsapp_business_account?.id) {
-        wabaId = phoneData.whatsapp_business_account.id;
-      }
+      if (phoneData?.whatsapp_business_account?.id) wabaId = phoneData.whatsapp_business_account.id;
     } catch (_) {}
   }
 
-  // Path 2: business_id → whatsapp_business_accounts
   if (!wabaId || wabaId === '987654321098765') {
     try {
-      const bizRes = await fetch(
-        `https://graph.facebook.com/v19.0/${BUSINESS_ID}/whatsapp_business_accounts?fields=id,name`,
-        { headers: hdr }
-      );
+      const bizRes = await fetch(`https://graph.facebook.com/v19.0/${BUSINESS_ID}/whatsapp_business_accounts?fields=id,name`, { headers: hdr });
       const bizData = await bizRes.json() as any;
       results.fromBusiness = bizData;
       if (bizData?.data?.[0]?.id) wabaId = bizData.data[0].id;
@@ -174,38 +139,15 @@ router.post('/waba-subscribe', async (req: Request, res: Response) => {
   }
 
   if (!wabaId || wabaId === '987654321098765') {
-    return res.json({
-      error: 'Cannot discover WABA ID automatically. Please provide it in the request body: { wabaId: "your-waba-id" }',
-      hint: 'Find WABA ID in: Meta Business Manager → Settings → WhatsApp Accounts, or in the WhatsApp Manager URL',
-      discoveryResults: results,
-    });
+    return res.json({ error: 'Cannot discover WABA ID automatically.', hint: 'Provide wabaId in request body', discoveryResults: results });
   }
 
-  // Subscribe this app to the WABA
   try {
-    const subRes = await fetch(
-      `https://graph.facebook.com/v19.0/${wabaId}/subscribed_apps`,
-      {
-        method: 'POST',
-        headers: { ...hdr, 'Content-Type': 'application/json' },
-      }
-    );
+    const subRes = await fetch(`https://graph.facebook.com/v19.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: { ...hdr, 'Content-Type': 'application/json' } });
     const subData = await subRes.json();
-
-    // Also check current subscriptions
-    const checkRes = await fetch(
-      `https://graph.facebook.com/v19.0/${wabaId}/subscribed_apps`,
-      { headers: hdr }
-    );
+    const checkRes = await fetch(`https://graph.facebook.com/v19.0/${wabaId}/subscribed_apps`, { headers: hdr });
     const checkData = await checkRes.json();
-
-    return res.json({
-      wabaId,
-      subscribeStatus: subRes.status,
-      subscribeResult: subData,
-      currentSubscribedApps: checkData,
-      discoveryResults: results,
-    });
+    return res.json({ wabaId, subscribeStatus: subRes.status, subscribeResult: subData, currentSubscribedApps: checkData, discoveryResults: results });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -219,35 +161,24 @@ router.post('/test-send', async (req: Request, res: Response) => {
   const templateName  = req.body?.template || process.env.WHATSAPP_TEMPLATE_NAME || 'bible_quiz_with_readings';
   const langCode      = req.body?.language || (templateName === 'hello_world' ? 'en_US' : 'en');
 
-  // Generate a real JWT flow token (same as sendQuizMessage) so the flow backend can verify it
   let flowToken = 'test-token-debug';
   if (process.env.JWT_SECRET) {
     const jwt = await import('jsonwebtoken');
     flowToken = jwt.default.sign({ phone }, process.env.JWT_SECRET, { expiresIn: '24h' });
   }
 
-  if (!phoneNumberId || !accessToken) {
-    return res.json({ error: 'WhatsApp env vars missing' });
-  }
+  if (!phoneNumberId || !accessToken) return res.json({ error: 'WhatsApp env vars missing' });
 
   const url = `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`;
   let body: any;
 
   if (templateName === 'hello_world') {
-    body = {
-      messaging_product: 'whatsapp',
-      to: phone,
-      type: 'template',
-      template: { name: 'hello_world', language: { code: langCode } },
-    };
+    body = { messaging_product: 'whatsapp', to: phone, type: 'template', template: { name: 'hello_world', language: { code: langCode } } };
   } else {
     body = {
-      messaging_product: 'whatsapp',
-      to: phone,
-      type: 'template',
+      messaging_product: 'whatsapp', to: phone, type: 'template',
       template: {
-        name: templateName,
-        language: { code: langCode },
+        name: templateName, language: { code: langCode },
         components: [
           { type: 'header', parameters: [{ type: 'text', text: '📖 Bible Quiz Daily — 12 Jul 2026' }] },
           { type: 'body', parameters: [
@@ -258,31 +189,20 @@ router.post('/test-send', async (req: Request, res: Response) => {
             { type: 'text', text: 'Friend' },
           ]},
           ...(req.body?.withFlow === false ? [] : [
-            { type: 'button', sub_type: 'flow', index: '0', parameters: [
-              { type: 'action', action: { flow_token: flowToken } },
-            ]},
+            { type: 'button', sub_type: 'flow', index: '0', parameters: [{ type: 'action', action: { flow_token: flowToken } }] },
           ]),
         ],
       },
     };
   }
 
-  const metaRes = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const metaRes = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const metaBody = await metaRes.json();
-
-  return res.json({
-    phone, phoneNumberId, templateName, language: langCode,
-    metaStatus: metaRes.status, metaOk: metaRes.ok,
-    metaResponse: metaBody,
-    sentBody: body,
-  });
+  return res.json({ phone, phoneNumberId, templateName, language: langCode, metaStatus: metaRes.status, metaOk: metaRes.ok, metaResponse: metaBody, sentBody: body });
 });
 
 // ── POST /api/cron/generate-questions ────────────────────────
+// Generates 3 questions for TOMORROW (runs on schedule)
 router.post('/generate-questions', async (_req: Request, res: Response) => {
   try {
     const tomorrow = new Date();
@@ -295,6 +215,29 @@ router.post('/generate-questions', async (_req: Request, res: Response) => {
     const questions = await generateDailyQuestions(quizDate);
     await saveQuestions(questions, quizDate);
     return res.json({ success: true, message: `✅ Generated ${questions.length} question(s) for ${quizDate}`, quizDate, count: questions.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── POST /api/cron/generate-today ────────────────────────────
+// Generates questions for TODAY (or custom quizDate in body).
+// Skips slots that already exist. Useful for filling missing slots.
+router.post('/generate-today', async (req: Request, res: Response) => {
+  try {
+    const quizDate = req.body?.quizDate || new Date().toISOString().split('T')[0];
+    const { data: existing } = await supabase.from('questions').select('slot').eq('quiz_date', quizDate).not('status', 'eq', 'rejected');
+    const existingSlots = (existing || []).map((q: any) => q.slot);
+    if (existingSlots.length >= 3) {
+      return res.json({ success: true, message: `All 3 questions already exist for ${quizDate}`, quizDate, existingSlots });
+    }
+    const questions = await generateDailyQuestions(quizDate);
+    const toSave = questions.filter((q: any) => !existingSlots.includes(q.slot));
+    if (toSave.length === 0) {
+      return res.json({ success: true, message: `Nothing new to save for ${quizDate}`, quizDate, existingSlots });
+    }
+    await saveQuestions(toSave, quizDate);
+    return res.json({ success: true, message: `✅ Generated ${toSave.length} new question(s) for ${quizDate}`, quizDate, savedSlots: toSave.map((q: any) => q.slot), skippedSlots: existingSlots });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -340,12 +283,8 @@ async function sendQuizMessage(phone: string, name: string, quizDate: string): P
   const dateFormatted = new Date(quizDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
   const clean = (s: string) => s.replace(/[\n\r\t]/g, ' ').trim();
   const liturgicalDay = clean(readings?.liturgical_day || 'Catholic Daily Readings').slice(0, 60);
-  const firstReading = readings?.first_reading_ref
-    ? clean(`${readings.first_reading_ref} — ${(readings.first_reading_text || '').slice(0, 80)}`).slice(0, 150)
-    : 'First Reading not available';
-  const gospel = readings?.gospel_ref
-    ? clean(`${readings.gospel_ref} — ${(readings.gospel_text || '').slice(0, 80)}`).slice(0, 150)
-    : 'Gospel not available';
+  const firstReading = readings?.first_reading_ref ? clean(`${readings.first_reading_ref} — ${(readings.first_reading_text || '').slice(0, 80)}`).slice(0, 150) : 'First Reading not available';
+  const gospel = readings?.gospel_ref ? clean(`${readings.gospel_ref} — ${(readings.gospel_text || '').slice(0, 80)}`).slice(0, 150) : 'Gospel not available';
   const reflection = readings?.reflection_en ? clean(readings.reflection_en).slice(0, 120) : "Reflect on today's Gospel.";
   const response = await fetch(
     `https://graph.facebook.com/v19.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
@@ -366,9 +305,7 @@ async function sendQuizMessage(phone: string, name: string, quizDate: string): P
               { type: 'text', text: reflection },
               { type: 'text', text: firstName },
             ]},
-            { type: 'button', sub_type: 'flow', index: '0', parameters: [
-              { type: 'action', action: { flow_token: flowToken } },
-            ]},
+            { type: 'button', sub_type: 'flow', index: '0', parameters: [{ type: 'action', action: { flow_token: flowToken } }] },
           ],
         },
       }),
