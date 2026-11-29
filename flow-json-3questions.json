@@ -1,0 +1,216 @@
+{
+  "version": "6.1",
+  "data_api_version": "3.0",
+  "routing_model": {
+    "WELCOME": ["QUESTION_ONE"],
+    "QUESTION_ONE": ["QUESTION_TWO"],
+    "QUESTION_TWO": ["QUESTION_THREE"],
+    "QUESTION_THREE": ["SUMMARY"]
+  },
+  "screens": [
+    {
+      "id": "WELCOME",
+      "title": "\u0926\u0948\u0928\u093f\u0915 \u092c\u093e\u0907\u092c\u0932 \u0915\u094d\u0935\u093f\u091c\u093c",
+      "data": {},
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "\u0926\u0948\u0928\u093f\u0915 \u092c\u093e\u0907\u092c\u0932 \u0915\u094d\u0935\u093f\u091c\u093c"
+          },
+          {
+            "type": "TextBody",
+            "text": "\u0906\u091c \u0915\u0947 \u0938\u0941\u0938\u092e\u093e\u091a\u093e\u0930 \u092a\u0930 \u0906\u0927\u093e\u0930\u093f\u0924 \u0924\u0940\u0928 \u092a\u094d\u0930\u0936\u094d\u0928\u094b\u0902 \u0915\u093e \u0909\u0924\u094d\u0924\u0930 \u0926\u0947\u0902\u0964\n\nOnce you submit each answer, you cannot go back."
+          },
+          {
+            "type": "Footer",
+            "label": "\u0936\u0941\u0930\u0942 \u0915\u0930\u0947\u0902",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "QUESTION_ONE",
+      "title": "\u092a\u094d\u0930\u0936\u094d\u0928 1 / 3",
+      "refresh_on_back": true,
+      "data": {
+        "q_id":      { "type": "string", "__example__": "abc123" },
+        "q_text":    { "type": "string", "__example__": "\u092f\u0940\u0936\u0941 \u0928\u0947 \u0915\u094d\u092f\u093e \u0915\u0939\u093e?" },
+        "q_english": { "type": "string", "__example__": "What did Jesus say?" },
+        "q_verse":   { "type": "string", "__example__": "Luke 1:1" },
+        "q_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id":    { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "A", "title": "A) \u0935\u093f\u0915\u0932\u094d\u092a A" },
+            { "id": "B", "title": "B) \u0935\u093f\u0915\u0932\u094d\u092a B" },
+            { "id": "C", "title": "C) \u0935\u093f\u0915\u0932\u094d\u092a C" },
+            { "id": "D", "title": "D) \u0935\u093f\u0915\u0932\u094d\u092a D" }
+          ]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextCaption",  "text": "${data.q_verse}" },
+          { "type": "TextHeading",  "text": "${data.q_text}" },
+          { "type": "TextBody",     "text": "${data.q_english}" },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "q_answer",
+            "label": "\u0909\u0924\u094d\u0924\u0930 \u091a\u0941\u0928\u0947\u0902",
+            "required": true,
+            "data-source": "${data.q_options}"
+          },
+          {
+            "type": "Footer",
+            "label": "\u0905\u0917\u0932\u093e \u092a\u094d\u0930\u0936\u094d\u0928 \u2192",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "q_id":     "${data.q_id}",
+                "q_answer": "${form.q_answer}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "QUESTION_TWO",
+      "title": "\u092a\u094d\u0930\u0936\u094d\u0928 2 / 3",
+      "refresh_on_back": true,
+      "data": {
+        "q_id":      { "type": "string", "__example__": "def456" },
+        "q_text":    { "type": "string", "__example__": "\u092a\u094d\u0930\u0936\u094d\u0928 2" },
+        "q_english": { "type": "string", "__example__": "Question 2" },
+        "q_verse":   { "type": "string", "__example__": "Luke 2:1" },
+        "q_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id":    { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "A", "title": "A) \u0935\u093f\u0915\u0932\u094d\u092a A" },
+            { "id": "B", "title": "B) \u0935\u093f\u0915\u0932\u094d\u092a B" },
+            { "id": "C", "title": "C) \u0935\u093f\u0915\u0932\u094d\u092a C" },
+            { "id": "D", "title": "D) \u0935\u093f\u0915\u0932\u094d\u092a D" }
+          ]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextCaption",  "text": "${data.q_verse}" },
+          { "type": "TextHeading",  "text": "${data.q_text}" },
+          { "type": "TextBody",     "text": "${data.q_english}" },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "q_answer",
+            "label": "\u0909\u0924\u094d\u0924\u0930 \u091a\u0941\u0928\u0947\u0902",
+            "required": true,
+            "data-source": "${data.q_options}"
+          },
+          {
+            "type": "Footer",
+            "label": "\u0905\u0917\u0932\u093e \u092a\u094d\u0930\u0936\u094d\u0928 \u2192",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "q_id":     "${data.q_id}",
+                "q_answer": "${form.q_answer}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "QUESTION_THREE",
+      "title": "\u092a\u094d\u0930\u0936\u094d\u0928 3 / 3",
+      "refresh_on_back": true,
+      "data": {
+        "q_id":      { "type": "string", "__example__": "ghi789" },
+        "q_text":    { "type": "string", "__example__": "\u092a\u094d\u0930\u0936\u094d\u0928 3" },
+        "q_english": { "type": "string", "__example__": "Question 3" },
+        "q_verse":   { "type": "string", "__example__": "Luke 3:1" },
+        "q_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id":    { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "A", "title": "A) \u0935\u093f\u0915\u0932\u094d\u092a A" },
+            { "id": "B", "title": "B) \u0935\u093f\u0915\u0932\u094d\u092a B" },
+            { "id": "C", "title": "C) \u0935\u093f\u0915\u0932\u094d\u092a C" },
+            { "id": "D", "title": "D) \u0935\u093f\u0915\u0932\u094d\u092a D" }
+          ]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextCaption",  "text": "${data.q_verse}" },
+          { "type": "TextHeading",  "text": "${data.q_text}" },
+          { "type": "TextBody",     "text": "${data.q_english}" },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "q_answer",
+            "label": "\u0909\u0924\u094d\u0924\u0930 \u091a\u0941\u0928\u0947\u0902",
+            "required": true,
+            "data-source": "${data.q_options}"
+          },
+          {
+            "type": "Footer",
+            "label": "\u091c\u092e\u093e \u0915\u0930\u0947\u0902 \u2713",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "q_id":     "${data.q_id}",
+                "q_answer": "${form.q_answer}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SUMMARY",
+      "title": "Quiz Complete",
+      "terminal": true,
+      "data": {
+        "score_text": { "type": "string", "__example__": "\u0906\u092a\u0915\u093e \u0938\u094d\u0915\u094b\u0930 \u0926\u0930\u094d\u091c \u0939\u094b \u0917\u092f\u093e!" },
+        "rank_label": { "type": "string", "__example__": "\u0906\u091c \u0915\u0940 \u0930\u0948\u0902\u0915: #1" },
+        "thank_you":  { "type": "string", "__example__": "\u092a\u0930\u093f\u0923\u093e\u092e \u092c\u093e\u0926 \u092e\u0947\u0902 \u0918\u094b\u0937\u093f\u0924 \u0915\u093f\u090f \u091c\u093e\u090f\u0902\u0917\u0947\u0964" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading", "text": "\ud83d\ude4f \u0927\u0928\u094d\u092f\u0935\u093e\u0926!" },
+          { "type": "TextBody",    "text": "${data.score_text}" },
+          { "type": "TextBody",    "text": "${data.rank_label}" },
+          { "type": "TextCaption", "text": "${data.thank_you}" }
+        ]
+      }
+    }
+  ]
+}
