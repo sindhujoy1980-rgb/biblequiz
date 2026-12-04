@@ -4,7 +4,13 @@
 
 import { Router, Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
-import { generateDailyQuestions, saveQuestions } from '../services/questionGenerator';
+import {
+  cleanupExpiredQuestions,
+  generateDailyPackage,
+  saveDailyReading,
+  saveQuestions,
+} from '../services/questionGenerator';
+import { getTodayIST, getTomorrowIST } from '../utils/date';
 
 const router = Router();
 
@@ -282,52 +288,127 @@ router.post('/test-send', async (req: Request, res: Response) => {
   });
 });
 
+// ── POST /api/cron/cleanup-questions ─────────────────────────
+// Removes all previous-day questions (whether pending, approved, or rejected)
+router.post('/cleanup-questions', async (_req: Request, res: Response) => {
+  try {
+    const today = getTodayIST();
+    const deleted = await cleanupExpiredQuestions(today);
+    return res.json({
+      success: true,
+      today,
+      deleted,
+      message: `Removed ${deleted} previous-day question(s) before ${today}`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // ── POST /api/cron/generate-questions ────────────────────────
 router.post('/generate-questions', async (_req: Request, res: Response) => {
   try {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const quizDate = tomorrow.toISOString().split('T')[0];
+    const today = getTodayIST();
+    const deletedOld = await cleanupExpiredQuestions(today);
+    const quizDate = getTomorrowIST();
     const { data: existing } = await supabase.from('questions').select('id').eq('quiz_date', quizDate).limit(1);
     if (existing && existing.length > 0) {
-      return res.json({ success: true, message: `Questions already exist for ${quizDate} — skipped`, quizDate });
+      return res.json({
+        success: true,
+        message: `Questions already exist for ${quizDate} — skipped`,
+        quizDate,
+        deletedOld,
+      });
     }
-    const questions = await generateDailyQuestions(quizDate);
-    await saveQuestions(questions, quizDate);
-    return res.json({ success: true, message: `✅ Generated ${questions.length} question(s) for ${quizDate}`, quizDate, count: questions.length });
+    const pkg = await generateDailyPackage(quizDate);
+    await saveQuestions(pkg.questions, quizDate, pkg.reading);
+    return res.json({
+      success: true,
+      message: `✅ Generated ${pkg.questions.length} question(s) + Gospel reflection for ${quizDate}`,
+      quizDate,
+      count: pkg.questions.length,
+      deletedOld,
+      gospelRef: pkg.reading.gospel_ref,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // ── POST /api/cron/generate-today ────────────────────────────
-// Generates questions for TODAY (or a custom quizDate in body).
-// Skips slots that already exist. Useful for filling missing slots.
+// Generates questions + daily Gospel reading/reflections for TODAY (or custom quizDate).
 router.post('/generate-today', async (req: Request, res: Response) => {
   try {
-    const quizDate = req.body?.quizDate || new Date().toISOString().split('T')[0];
-    const { data: existing } = await supabase.from('questions').select('slot').eq('quiz_date', quizDate).not('status', 'eq', 'rejected');
+    const today = getTodayIST();
+    await cleanupExpiredQuestions(today);
+    const quizDate = typeof req.body?.quizDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.quizDate)
+      ? req.body.quizDate
+      : today;
+
+    if (req.body?.force) {
+      await supabase.from('questions').delete().eq('quiz_date', quizDate);
+    }
+
+    const { data: existing } = await supabase
+      .from('questions')
+      .select('slot')
+      .eq('quiz_date', quizDate)
+      .not('status', 'eq', 'rejected');
     const existingSlots = (existing || []).map((q: any) => q.slot);
+
+    const pkg = await generateDailyPackage(quizDate);
+    await saveDailyReading(pkg.reading, quizDate);
+
     if (existingSlots.length >= 3) {
-      return res.json({ success: true, message: `All 3 questions already exist for ${quizDate}`, quizDate, existingSlots });
+      return res.json({
+        success: true,
+        message: `All 3 questions already exist for ${quizDate} (refreshed reading & reflection)`,
+        quizDate,
+        existingSlots,
+        gospelRef: pkg.reading.gospel_ref,
+      });
     }
-    const questions = await generateDailyQuestions(quizDate);
-    // Only save slots that don't already exist
-    const toSave = questions.filter((q: any) => !existingSlots.includes(q.slot));
+
+    const toSave = pkg.questions.filter((q: any) => !existingSlots.includes(q.slot));
     if (toSave.length === 0) {
-      return res.json({ success: true, message: `Nothing new to save for ${quizDate}`, quizDate, existingSlots });
+      return res.json({
+        success: true,
+        message: `Nothing new to save for ${quizDate}`,
+        quizDate,
+        existingSlots,
+      });
     }
-    await saveQuestions(toSave, quizDate);
-    return res.json({ success: true, message: `✅ Generated ${toSave.length} new question(s) for ${quizDate}`, quizDate, savedSlots: toSave.map((q: any) => q.slot), skippedSlots: existingSlots });
+    await saveQuestions(toSave, quizDate, pkg.reading);
+    return res.json({
+      success: true,
+      message: `✅ Generated ${toSave.length} new question(s) + Gospel reflection for ${quizDate}`,
+      quizDate,
+      savedSlots: toSave.map((q: any) => q.slot),
+      skippedSlots: existingSlots,
+      gospelRef: pkg.reading.gospel_ref,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // ── POST /api/cron/send-quiz ──────────────────────────────────
-router.post('/send-quiz', async (_req: Request, res: Response) => {
+// Manual-only + strict approval required:
+//   - Rejects automated cron callers missing x-manual-send: true & { manual: true }
+//   - Requires >= 1 approved question and 0 pending questions for today
+router.post('/send-quiz', async (req: Request, res: Response) => {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const isManualSend = req.headers['x-manual-send'] === 'true' && req.body?.manual === true;
+    if (!isManualSend) {
+      return res.status(403).json({
+        success: false,
+        manualOnly: true,
+        error: 'Automatic WhatsApp sending is disabled. Approve questions and trigger Send manually from the Admin Portal.',
+      });
+    }
+
+    const today = getTodayIST();
+    await cleanupExpiredQuestions(today);
 
     // Prevent duplicate daily broadcasts
     const sentKey = `sent_quiz_${today}`;
@@ -348,11 +429,32 @@ router.post('/send-quiz', async (_req: Request, res: Response) => {
       });
     }
 
-    const { data: questions, error: qError } = await supabase
-      .from('questions').select('id').eq('quiz_date', today).not('status', 'eq', 'rejected').limit(1);
-    if (qError || !questions || questions.length < 1) {
-      return res.status(400).json({ success: false, error: `No question for ${today}` });
+    const { data: dayQuestions, error: qError } = await supabase
+      .from('questions')
+      .select('id, slot, status')
+      .eq('quiz_date', today);
+
+    if (qError) {
+      return res.status(500).json({ success: false, error: qError.message });
     }
+
+    const pendingQuestions = (dayQuestions || []).filter((q: any) => q.status === 'pending');
+    const approvedQuestions = (dayQuestions || []).filter((q: any) => q.status === 'approved');
+
+    if (approvedQuestions.length < 1) {
+      return res.status(400).json({
+        success: false,
+        error: `No approved questions found for ${today}. Approve questions in Question Review before sending.`,
+      });
+    }
+
+    if (pendingQuestions.length > 0) {
+      return res.status(400).json({
+        success: false,
+        error: `${pendingQuestions.length} question(s) for ${today} are still pending review. Approve or reject all pending questions before sending.`,
+      });
+    }
+
     const { data: users, error: uError } = await supabase
       .from('users').select('id, phone, name').eq('status', 'active');
     if (uError || !users) return res.status(500).json({ success: false, error: 'Failed to fetch users' });
@@ -386,20 +488,28 @@ async function sendQuizMessage(phone: string, name: string, quizDate: string): P
   const flowToken = jwt.default.sign({ phone }, process.env.JWT_SECRET!, { expiresIn: '24h' });
   const { data: readings } = await supabase
     .from('daily_readings')
-    .select('liturgical_day, first_reading_ref, first_reading_text, gospel_ref, gospel_text, reflection_en')
-    .eq('reading_date', quizDate).single();
-  const firstName = name.split(' ')[0];
+    .select('liturgical_day, gospel, gospel_ref, gospel_text, gospel_theme, reflection_hi, reflection_en')
+    .eq('reading_date', quizDate)
+    .maybeSingle();
+  const firstName = (name || 'Friend').split(' ')[0].slice(0, 40);
   const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'bible_quiz_with_readings';
-  const dateFormatted = new Date(quizDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-  const clean = (s: string) => s.replace(/[\n\r\t]/g, ' ').trim();
-  const liturgicalDay = clean(readings?.liturgical_day || 'Catholic Daily Readings').slice(0, 60);
-  const firstReading = readings?.first_reading_ref
-    ? clean(`${readings.first_reading_ref} — ${(readings.first_reading_text || '').slice(0, 80)}`).slice(0, 150)
-    : 'First Reading not available';
-  const gospel = readings?.gospel_ref
-    ? clean(`${readings.gospel_ref} — ${(readings.gospel_text || '').slice(0, 80)}`).slice(0, 150)
-    : 'Gospel not available';
-  const reflection = readings?.reflection_en ? clean(readings.reflection_en).slice(0, 120) : "Reflect on today's Gospel.";
+  const dateFormatted = new Date(`${quizDate}T12:00:00Z`).toLocaleDateString('en-IN', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata',
+  });
+  const clean = (s: string) => s.replace(/[\n\r\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const liturgicalDay = clean(readings?.liturgical_day || 'Catholic Daily Mass').slice(0, 70);
+  const gospelRef = clean(readings?.gospel_ref || readings?.gospel || '');
+  const gospelTheme = clean(readings?.gospel_theme || '');
+  // Keep slot 2 focused on today's Gospel (staying well inside Meta's 1,024-char total body cap)
+  const gospelFocus = clean(
+    gospelTheme || (gospelRef ? `Daily Gospel: ${gospelRef}` : 'Daily Gospel Quiz')
+  ).slice(0, 120);
+  const gospel = gospelRef
+    ? clean(`${gospelRef}${readings?.gospel_text ? ' — ' + readings.gospel_text : ''}`).slice(0, 280)
+    : 'Today\'s Gospel reading';
+  const reflection = clean(
+    readings?.reflection_en || readings?.reflection_hi || readings?.gospel_theme || "Reflect on today's Gospel."
+  ).slice(0, 260);
   const response = await fetch(
     `https://graph.facebook.com/v19.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
     {
@@ -414,7 +524,7 @@ async function sendQuizMessage(phone: string, name: string, quizDate: string): P
             { type: 'header', parameters: [{ type: 'text', text: `📖 Bible Quiz Daily — ${dateFormatted}` }] },
             { type: 'body', parameters: [
               { type: 'text', text: liturgicalDay },
-              { type: 'text', text: firstReading },
+              { type: 'text', text: gospelFocus },
               { type: 'text', text: gospel },
               { type: 'text', text: reflection },
               { type: 'text', text: firstName },

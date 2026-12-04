@@ -3,7 +3,7 @@
 // WhatsApp Flow Data Exchange - 3 QUESTIONS per day
 // POST /api/flow/exchange  <- Meta calls this
 //
-// Flow: WELCOME -> QUESTION_ONE -> QUESTION_TWO -> QUESTION_THREE -> SUMMARY
+// Flow: WELCOME -> QUESTION_1 -> QUESTION_2 -> QUESTION_3 -> SUMMARY
 // - No correct/incorrect shown to user (results announced later)
 // - refresh_on_back prevents going back to previous questions
 // ============================================================
@@ -11,6 +11,7 @@
 import { Router, Request, Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import { getTodayIST } from '../utils/date';
 
 const router = Router();
 
@@ -82,7 +83,7 @@ async function dbg(step: string, fields: Record<string, string>) {
   } catch (_) { /* silent */ }
 }
 
-// -- Fetch question by slot for today ------------------------
+// -- Fetch APPROVED question by slot for today ---------------
 async function fetchQuestion(today: string, slot: 1 | 2 | 3) {
   const cleanOpt = (s: string) => (s || '').replace(/[\n\r\t]/g, ' ').trim() || '--';
   const { data, error } = await supabase
@@ -90,7 +91,7 @@ async function fetchQuestion(today: string, slot: 1 | 2 | 3) {
     .select('id, slot, category, question_text, english_question, option_a, option_b, option_c, option_d, verse_reference, correct_answer')
     .eq('quiz_date', today)
     .eq('slot', slot)
-    .not('status', 'eq', 'rejected')
+    .eq('status', 'approved')
     .single();
 
   if (error || !data) return null;
@@ -113,7 +114,7 @@ async function fetchQuestion(today: string, slot: 1 | 2 | 3) {
 // -- Diagnostic: GET /api/flow/test-exchange -----------------
 router.get('/test-exchange', async (_req: Request, res: Response) => {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayIST();
     const q1 = await fetchQuestion(today, 1);
     const q2 = await fetchQuestion(today, 2);
     const q3 = await fetchQuestion(today, 3);
@@ -173,7 +174,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       return res.send(encryptResponse({ version, data: { status: 'active' } }, aesKey, iv));
     }
 
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayIST();
 
     // ── INIT -> WELCOME (static) ─────────────────────────────
     if (action === 'init') {
@@ -199,7 +200,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       return res.send(encryptResponse({ version, screen: 'QUESTION_THREE', data: qData }, aesKey, iv));
     }
 
-    // ── data_exchange: WELCOME "Start Quiz" -> QUESTION_ONE ───────────
+    // ── data_exchange: WELCOME "Start Quiz" -> Q1 ───────────
     if (action === 'data_exchange' && (!screen || screen === 'WELCOME')) {
       await dbg('DE_WELCOME', { action, screen: screen ?? '', notes: `date=${today}` });
 
@@ -215,7 +216,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
             .eq('user_id', existingUser.id)
             .eq('quiz_date', today);
           if ((count ?? 0) >= 3) {
-            await dbg('DE_WELCOME_ALREADY_DONE', { action, notes: 'user already answered all 3 today' });
+            await dbg('DE_WELCOME_ALREADY_DONE', { action, notes: `user already answered all 3 today` });
             return res.send(encryptResponse({
               version, screen: 'SUMMARY',
               data: {
@@ -238,7 +239,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       return res.send(encryptResponse({ version, screen: 'QUESTION_ONE', data: qData }, aesKey, iv));
     }
 
-    // ── data_exchange: QUESTION_ONE -> save Q1 -> serve QUESTION_TWO ────
+    // ── data_exchange: QUESTION_ONE -> save Q1 -> serve Q2 ────
     if (action === 'data_exchange' && screen === 'QUESTION_ONE') {
       const { q_id, q_answer } = payload || {};
       await dbg('DE_Q1', { action, screen, notes: `q_id=${q_id} answer=${q_answer}` });
@@ -257,7 +258,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       }
 
       const q = await fetchQuestion(today, 2);
-      await dbg('DE_Q1_RESP', { action, response_screen: 'QUESTION_TWO', notes: `found=${q ? 'yes' : 'no'}` });
+      await dbg('DE_Q1_RESP', { action, response_screen: 'QUESTION_2', notes: `found=${q ? 'yes' : 'no'}` });
 
       const qData = q ? (({ correct_answer: _, ...rest }) => rest)(q) : {
         q_id: '', q_text: 'प्रश्न 2 उपलब्ध नहीं है।', q_english: '', q_verse: '', q_options: [],
@@ -265,7 +266,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       return res.send(encryptResponse({ version, screen: 'QUESTION_TWO', data: qData }, aesKey, iv));
     }
 
-    // ── data_exchange: QUESTION_TWO -> save Q2 -> serve QUESTION_THREE ────
+    // ── data_exchange: QUESTION_TWO -> save Q2 -> serve Q3 ────
     if (action === 'data_exchange' && screen === 'QUESTION_TWO') {
       const { q_id, q_answer } = payload || {};
       await dbg('DE_Q2', { action, screen, notes: `q_id=${q_id} answer=${q_answer}` });
@@ -284,7 +285,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       }
 
       const q = await fetchQuestion(today, 3);
-      await dbg('DE_Q2_RESP', { action, response_screen: 'QUESTION_THREE', notes: `found=${q ? 'yes' : 'no'}` });
+      await dbg('DE_Q2_RESP', { action, response_screen: 'QUESTION_3', notes: `found=${q ? 'yes' : 'no'}` });
 
       const qData = q ? (({ correct_answer: _, ...rest }) => rest)(q) : {
         q_id: '', q_text: 'प्रश्न 3 उपलब्ध नहीं है।', q_english: '', q_verse: '', q_options: [],
@@ -302,6 +303,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
       if (phone) {
         const { data: user } = await supabase.from('users').select('id').eq('phone', phone).eq('status', 'active').single();
         if (user) {
+          // Save Q3
           const { data: existing3 } = await supabase.from('responses').select('id').eq('user_id', user.id).eq('quiz_date', today).eq('slot', 3).maybeSingle();
           if (!existing3) {
             const { data: question } = await supabase.from('questions').select('correct_answer').eq('id', q_id).single();
@@ -309,10 +311,12 @@ router.post('/exchange', async (req: Request, res: Response) => {
             await supabase.from('responses').insert({ user_id: user.id, quiz_date: today, question_id: q_id, slot: 3, selected_option: q_answer, is_correct: isCorrect });
           }
 
+          // Tally total score from all 3 slots
           const { data: responses } = await supabase.from('responses').select('is_correct').eq('user_id', user.id).eq('quiz_date', today);
           const score = (responses || []).filter(r => r.is_correct).length;
           const percentage = responses && responses.length > 0 ? Math.round((score / responses.length) * 100) : 0;
 
+          // Rank = number of users whose score is HIGHER than ours + 1
           const { count: betterCount } = await supabase
             .from('scores')
             .select('*', { count: 'exact', head: true })
@@ -320,6 +324,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
             .gt('score', score);
           rank = (betterCount ?? 0) + 1;
 
+          // Save/update total score (upsert in case of re-submit)
           const { data: existingScore } = await supabase.from('scores').select('id').eq('user_id', user.id).eq('quiz_date', today).maybeSingle();
           if (!existingScore) {
             await supabase.from('scores').insert({ user_id: user.id, quiz_date: today, score, percentage, rank });
