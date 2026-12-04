@@ -659,8 +659,8 @@ router.post('/send-quiz', async (req: Request, res: Response) => {
 });
 
 // ── POST /api/cron/send-group-content ────────────────────────
-// Send files (document/image/audio/video), Catholic Gospel reading, or text
-// to a Custom Group, selected users, all active users, or a configured Group Bridge webhook.
+// Send files (document/image/audio/video), Gospel reading, or text
+// to a Custom Group, selected users, or all active users.
 router.post('/send-group-content', async (req: Request, res: Response) => {
   try {
     const isManualSend = req.headers['x-manual-send'] === 'true' && req.body?.manual === true;
@@ -941,6 +941,7 @@ async function resolveActiveMeta1QConfig(): Promise<{
     const setupRes = await setupMeta1QFlowAndTemplate();
     cfg = setupRes.config;
   } else if (cfg.templateStatus !== 'APPROVED' && process.env.WHATSAPP_ACCESS_TOKEN) {
+    // Re-check live approval status on Meta
     try {
       const wabaId = cfg.wabaId || (await discoverProductionWabaId());
       const tplRes = await fetch(
@@ -996,9 +997,10 @@ async function sendQuizMessage(phone: string, name: string, quizDate: string): P
 
   // 1. If our clean no-reflection template is APPROVED on Meta, send it!
   if (metaCfg.templateApproved) {
-    const enSnippet = truncateCleanly(clean(enPassageFull), 235);
-    const hiSnippet = truncateCleanly(clean(hiPassageFull), 235);
-    const romanSnippet = truncateCleanly(clean(romanPassageFull || hiSnippet), 235);
+    // Balance lengths carefully inside Meta's 1,024-char template body cap
+    const enSnippet = truncateCleanly(clean(enPassageFull), 205);
+    const hiSnippet = truncateCleanly(clean(hiPassageFull), 205);
+    const romanSnippet = truncateCleanly(clean(romanPassageFull || hiSnippet), 205);
 
     const response = await fetch(
       `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,

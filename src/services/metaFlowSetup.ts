@@ -307,7 +307,7 @@ export async function setupMeta1QFlowAndTemplate(options?: { forceNewFlow?: bool
         {
           type: 'HEADER',
           format: 'TEXT',
-          text: '📖 Bible Quiz Daily — {{1}}',
+          text: 'Bible Quiz Daily - {{1}}',
           example: { header_text: ['4 Dec 2026'] },
         },
         {
