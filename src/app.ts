@@ -58,6 +58,7 @@ const flowLimiter = rateLimit({
 
 app.use(generalLimiter);
 app.use(express.json({
+  limit: '4mb',
   verify: (req: any, _res, buf) => {
     req.rawBody = buf;
   }

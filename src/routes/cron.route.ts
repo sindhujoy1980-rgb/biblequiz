@@ -392,10 +392,137 @@ router.post('/generate-today', async (req: Request, res: Response) => {
   }
 });
 
+// ── Helper: parse JSON safely from app_settings ─────────────
+function parseJsonSetting<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+type DeliveredUserRecord = {
+  userId: string;
+  phone: string;
+  name: string;
+  sentAt: string;
+};
+
+type CustomGroupRecord = {
+  id: string;
+  name: string;
+  description?: string;
+  memberIds: string[];
+};
+
+async function getDeliveredUsersMap(
+  today: string,
+  allActiveUsers: Array<{ id: string; phone: string; name: string; joined_date?: string | null }>,
+): Promise<Record<string, DeliveredUserRecord>> {
+  const sentKey = `sent_quiz_${today}`;
+  const usersKey = `sent_quiz_users_${today}`;
+
+  const [{ data: settingRows }, { data: quizRow }] = await Promise.all([
+    supabase.from('app_settings').select('key, value').in('key', [sentKey, usersKey]),
+    supabase.from('quizzes').select('published, published_at').eq('quiz_date', today).maybeSingle(),
+  ]);
+
+  const usersRow = (settingRows || []).find((r: any) => r.key === usersKey);
+  const map = parseJsonSetting<Record<string, DeliveredUserRecord>>(usersRow?.value, {});
+
+  // Legacy migration: if today's legacy broadcast ran before per-user tracking existed,
+  // mark users who had already joined at that timestamp as sent, leaving newer users unsent.
+  if (Object.keys(map).length === 0) {
+    const legacyRow = (settingRows || []).find((r: any) => r.key === sentKey);
+    const legacyTs =
+      (typeof legacyRow?.value === 'string' && legacyRow.value) ||
+      (quizRow?.published && typeof quizRow.published_at === 'string' && quizRow.published_at.startsWith(today)
+        ? quizRow.published_at
+        : '');
+
+    if (legacyTs) {
+      const legacyMs = Date.parse(legacyTs);
+      for (const u of allActiveUsers) {
+        const joinedMs = u.joined_date ? Date.parse(u.joined_date) : 0;
+        if (!Number.isNaN(legacyMs) && joinedMs <= legacyMs) {
+          map[u.id] = { userId: u.id, phone: u.phone, name: u.name, sentAt: legacyTs };
+        }
+      }
+    }
+  }
+
+  return map;
+}
+
+async function ensureDailyReadingWithReflections(quizDate: string) {
+  const { data: readings } = await supabase
+    .from('daily_readings')
+    .select('liturgical_day, gospel, gospel_ref, gospel_text, gospel_theme, reflection_hi, reflection_en')
+    .eq('reading_date', quizDate)
+    .maybeSingle();
+
+  if (readings?.gospel_text && (readings?.reflection_en || readings?.reflection_hi)) {
+    return readings;
+  }
+
+  // Fallback reflection backfill from approved questions or Gemini if reflection columns are blank
+  const { data: qs } = await supabase
+    .from('questions')
+    .select('verse_reference, english_question, explanation, liturgical_day')
+    .eq('quiz_date', quizDate)
+    .eq('status', 'approved')
+    .order('slot', { ascending: true });
+
+  const firstQ = qs?.[0];
+  let generatedRefEn = readings?.reflection_en || readings?.gospel_theme || '';
+  let generatedRefHi = readings?.reflection_hi || firstQ?.explanation || '';
+
+  if ((!readings?.reflection_en || !readings?.reflection_hi) && process.env.GEMINI_API_KEY && (readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference)) {
+    try {
+      const { GoogleGenerativeAI } = await import('@google/generative-ai');
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+      const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-2.0-flash' });
+      const refLabel = readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference;
+      const excerpt = (readings?.gospel_text || '').slice(0, 1200);
+      const res = await model.generateContent(
+        `Write a concise 2-sentence Catholic daily spiritual reflection on ${refLabel}${excerpt ? ` (${excerpt})` : ''}.\nReturn ONLY valid JSON: {"reflection_hi":"...Hindi Devanagari...","reflection_en":"...English..."}`
+      );
+      const raw = res.response.text().trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+      const parsed = JSON.parse(raw);
+      if (parsed.reflection_en) generatedRefEn = parsed.reflection_en;
+      if (parsed.reflection_hi) generatedRefHi = parsed.reflection_hi;
+    } catch {
+      // Keep non-AI fallback cleanly
+    }
+  }
+
+  if (readings || firstQ) {
+    const updated = {
+      reading_date:   quizDate,
+      liturgical_day: readings?.liturgical_day || firstQ?.liturgical_day || 'Catholic Daily Mass',
+      gospel:         readings?.gospel || readings?.gospel_ref || firstQ?.verse_reference || '',
+      gospel_ref:     readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference || '',
+      gospel_text:    readings?.gospel_text || '',
+      gospel_theme:   readings?.gospel_theme || '',
+      reflection_hi:  generatedRefHi,
+      reflection_en:  generatedRefEn,
+    };
+    if (updated.gospel_ref) {
+      await supabase.from('daily_readings').upsert(updated, { onConflict: 'reading_date' });
+    }
+    return updated;
+  }
+
+  return readings;
+}
+
 // ── POST /api/cron/send-quiz ──────────────────────────────────
-// Manual-only + strict approval required:
+// Manual-only + strict approval required + per-user one-time-per-day tracking:
 //   - Rejects automated cron callers missing x-manual-send: true & { manual: true }
 //   - Requires >= 1 approved question and 0 pending questions for today
+//   - Allows sending to newly added / unsent users, custom groups, or specific users
+//     without re-sending to users who already received today's quiz.
 router.post('/send-quiz', async (req: Request, res: Response) => {
   try {
     const isManualSend = req.headers['x-manual-send'] === 'true' && req.body?.manual === true;
@@ -409,25 +536,6 @@ router.post('/send-quiz', async (req: Request, res: Response) => {
 
     const today = getTodayIST();
     await cleanupExpiredQuestions(today);
-
-    // Prevent duplicate daily broadcasts
-    const sentKey = `sent_quiz_${today}`;
-    const [{ data: sentRows }, { data: quizRow }] = await Promise.all([
-      supabase.from('app_settings').select('key, value').in('key', ['last_sent_date', sentKey]),
-      supabase.from('quizzes').select('published, published_at').eq('quiz_date', today).maybeSingle(),
-    ]);
-
-    const alreadySent =
-      (sentRows || []).some((r: any) => (r.key === sentKey && Boolean(r.value)) || (r.key === 'last_sent_date' && r.value === today)) ||
-      Boolean(quizRow?.published && typeof quizRow.published_at === 'string' && quizRow.published_at.startsWith(today));
-
-    if (alreadySent) {
-      return res.status(409).json({
-        success: false,
-        alreadySent: true,
-        error: `Quiz already sent today (${today}). Cannot send again for the same day.`,
-      });
-    }
 
     const { data: dayQuestions, error: qError } = await supabase
       .from('questions')
@@ -456,28 +564,326 @@ router.post('/send-quiz', async (req: Request, res: Response) => {
     }
 
     const { data: users, error: uError } = await supabase
-      .from('users').select('id, phone, name').eq('status', 'active');
+      .from('users')
+      .select('id, phone, name, joined_date')
+      .eq('status', 'active');
     if (uError || !users) return res.status(500).json({ success: false, error: 'Failed to fetch users' });
 
-    const results = await Promise.allSettled(users.map(u => sendQuizMessage(u.phone, u.name, today)));
+    const deliveredMap = await getDeliveredUsersMap(today, users);
+    const alreadyDeliveredPhones = new Set(Object.values(deliveredMap).map(d => d.phone));
+
+    const targetType = typeof req.body?.targetType === 'string' ? req.body.targetType : 'unsent';
+    const groupId    = typeof req.body?.groupId === 'string' ? req.body.groupId : '';
+    const userIdsReq = Array.isArray(req.body?.userIds) ? req.body.userIds.map(String) : [];
+
+    let candidateUsers = users;
+    if (targetType === 'group') {
+      if (!groupId) {
+        return res.status(400).json({ success: false, error: 'groupId is required when targetType is "group".' });
+      }
+      const { data: grpSetting } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'custom_groups')
+        .maybeSingle();
+      const groups = parseJsonSetting<CustomGroupRecord[]>(grpSetting?.value, []);
+      const group = groups.find(g => g.id === groupId);
+      if (!group) {
+        return res.status(404).json({ success: false, error: 'Custom group not found.' });
+      }
+      const memberSet = new Set(group.memberIds || []);
+      candidateUsers = users.filter(u => memberSet.has(u.id));
+    } else if (targetType === 'users') {
+      if (userIdsReq.length === 0) {
+        return res.status(400).json({ success: false, error: 'userIds must contain at least one user ID.' });
+      }
+      const idSet = new Set(userIdsReq);
+      candidateUsers = users.filter(u => idSet.has(u.id));
+    }
+
+    if (candidateUsers.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No active users matched the selected target.',
+      });
+    }
+
+    const eligibleUsers = candidateUsers.filter(
+      u => !deliveredMap[u.id] && !alreadyDeliveredPhones.has(u.phone)
+    );
+    const skippedAlreadySent = candidateUsers.length - eligibleUsers.length;
+
+    if (eligibleUsers.length === 0) {
+      return res.status(409).json({
+        success: false,
+        alreadySent: true,
+        skippedAlreadySent,
+        error: `All ${candidateUsers.length} selected user(s) already received today's quiz (${today}). Add a new user or pick a group with unsent members.`,
+      });
+    }
+
+    // Ensure today's reading + reflections are populated before sending
+    await ensureDailyReadingWithReflections(today);
+
+    const results = await Promise.allSettled(eligibleUsers.map(u => sendQuizMessage(u.phone, u.name, today)));
     let sent = 0, failed = 0;
     const debugResults: any[] = [];
+    const nowIso = new Date().toISOString();
+    const sentUsers: Array<{ id: string; name: string; phone: string }> = [];
+
     results.forEach((result, i) => {
-      const user = users[i];
-      if (result.status === 'fulfilled') { sent++; debugResults.push({ phone: user.phone, status: 'sent', messageId: result.value }); }
-      else { failed++; debugResults.push({ phone: user.phone, status: 'failed', error: result.reason?.message }); }
+      const user = eligibleUsers[i];
+      if (result.status === 'fulfilled') {
+        sent++;
+        sentUsers.push({ id: user.id, name: user.name, phone: user.phone });
+        deliveredMap[user.id] = { userId: user.id, phone: user.phone, name: user.name, sentAt: nowIso };
+        debugResults.push({ id: user.id, name: user.name, phone: user.phone, status: 'sent', messageId: result.value });
+      } else {
+        failed++;
+        debugResults.push({ id: user.id, name: user.name, phone: user.phone, status: 'failed', error: result.reason?.message });
+      }
     });
 
-    const nowIso = new Date().toISOString();
     await supabase.from('quizzes').upsert({ quiz_date: today, published: true, published_at: nowIso }, { onConflict: 'quiz_date' });
     if (sent > 0) {
       await supabase.from('app_settings').upsert([
-        { key: sentKey,          value: nowIso, updated_at: nowIso },
-        { key: 'last_sent_date', value: today,  updated_at: nowIso },
+        { key: `sent_quiz_${today}`,       value: nowIso, updated_at: nowIso },
+        { key: `sent_quiz_users_${today}`, value: JSON.stringify(deliveredMap), updated_at: nowIso },
+        { key: 'last_sent_date',           value: today,  updated_at: nowIso },
       ], { onConflict: 'key' });
     }
 
-    return res.json({ success: true, message: `Quiz sent for ${today}`, sent, failed, total: users.length, debug: debugResults });
+    return res.json({
+      success: true,
+      message: `Quiz sent to ${sent} user(s) for ${today}`,
+      sent,
+      failed,
+      skippedAlreadySent,
+      total: eligibleUsers.length,
+      sentUsers,
+      debug: debugResults,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── POST /api/cron/send-group-content ────────────────────────
+// Send files (document/image/audio/video), Gospel reading + reflection, or text
+// to a Custom Group, selected users, or all active users.
+router.post('/send-group-content', async (req: Request, res: Response) => {
+  try {
+    const isManualSend = req.headers['x-manual-send'] === 'true' && req.body?.manual === true;
+    if (!isManualSend) {
+      return res.status(403).json({
+        success: false,
+        error: 'Manual authorization required to send WhatsApp group content.',
+      });
+    }
+
+    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+    const accessToken   = process.env.WHATSAPP_ACCESS_TOKEN;
+    if (!phoneNumberId || !accessToken) {
+      return res.status(500).json({ success: false, error: 'WhatsApp credentials missing on backend.' });
+    }
+
+    const {
+      targetType = 'group',
+      groupId = '',
+      userIds = [],
+      contentType = 'reading_reflection',
+      text = '',
+      caption = '',
+      mediaType = 'document',
+      mediaUrl = '',
+      fileBase64 = '',
+      fileName = '',
+      mimeType = 'application/pdf',
+      templateName = '',
+      templateLanguage = 'en',
+    } = req.body || {};
+
+    const { data: users, error: uError } = await supabase
+      .from('users')
+      .select('id, phone, name')
+      .eq('status', 'active');
+    if (uError || !users) {
+      return res.status(500).json({ success: false, error: 'Failed to fetch active users' });
+    }
+
+    let recipients = users;
+    let targetLabel = 'All active users';
+
+    if (targetType === 'group') {
+      if (!groupId) return res.status(400).json({ success: false, error: 'groupId is required' });
+      const { data: grpSetting } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'custom_groups')
+        .maybeSingle();
+      const groups = parseJsonSetting<CustomGroupRecord[]>(grpSetting?.value, []);
+      const group = groups.find(g => g.id === groupId);
+      if (!group) return res.status(404).json({ success: false, error: 'Group not found' });
+      const memberSet = new Set(group.memberIds || []);
+      recipients = users.filter(u => memberSet.has(u.id));
+      targetLabel = group.name;
+    } else if (targetType === 'users') {
+      const idSet = new Set((Array.isArray(userIds) ? userIds : []).map(String));
+      recipients = users.filter(u => idSet.has(u.id));
+      targetLabel = `${recipients.length} selected user(s)`;
+    }
+
+    if (recipients.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: `No active recipients found in ${targetLabel}.`,
+      });
+    }
+
+    const validMediaTypes = new Set(['document', 'image', 'audio', 'video']);
+    const resolvedMediaType = validMediaTypes.has(mediaType) ? mediaType : 'document';
+
+    let uploadedMediaId = '';
+    if (contentType === 'file') {
+      if (!fileBase64 && !mediaUrl) {
+        return res.status(400).json({ success: false, error: 'Provide either an uploaded file or a public HTTPS file URL.' });
+      }
+      if (fileBase64) {
+        const cleanB64 = String(fileBase64).replace(/^data:[^;]+;base64,/, '');
+        const buffer = Buffer.from(cleanB64, 'base64');
+        const form = new FormData();
+        form.append('messaging_product', 'whatsapp');
+        form.append('file', new Blob([buffer], { type: mimeType || 'application/octet-stream' }), fileName || 'attachment');
+
+        const uploadRes = await fetch(
+          `https://graph.facebook.com/v19.0/${phoneNumberId}/media`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${accessToken}` },
+            body: form,
+            signal: AbortSignal.timeout(25000),
+          }
+        );
+        const uploadJson = await uploadRes.json() as any;
+        if (!uploadRes.ok || !uploadJson?.id) {
+          return res.status(502).json({
+            success: false,
+            error: `Meta media upload failed: ${JSON.stringify(uploadJson)}`,
+          });
+        }
+        uploadedMediaId = String(uploadJson.id);
+      }
+    }
+
+    let finalMessageText = String(text || '').trim();
+    if (contentType === 'reading_reflection' && !finalMessageText) {
+      const today = getTodayIST();
+      const readings = await ensureDailyReadingWithReflections(today);
+      const gospelRef = readings?.gospel_ref || readings?.gospel || "Today's Gospel";
+      const parts = [
+        `✝️ *${readings?.liturgical_day || 'Catholic Daily Mass'}* (${today})`,
+        `📖 *Gospel: ${gospelRef}*`,
+        readings?.gospel_text ? `\n${readings.gospel_text}` : '',
+        readings?.reflection_hi ? `\n🙏 *चिंतन (Reflection):*\n${readings.reflection_hi}` : '',
+        readings?.reflection_en ? `\n💡 *Reflection (EN):*\n${readings.reflection_en}` : '',
+      ].filter(Boolean);
+      finalMessageText = parts.join('\n').trim();
+    }
+
+    if ((contentType === 'text' || contentType === 'reading_reflection') && !finalMessageText) {
+      return res.status(400).json({ success: false, error: 'Message content cannot be empty.' });
+    }
+
+    const sendToPhone = async (phone: string): Promise<string> => {
+      let payload: Record<string, any>;
+      if (contentType === 'file') {
+        const mediaObj: Record<string, string> = uploadedMediaId
+          ? { id: uploadedMediaId }
+          : { link: String(mediaUrl).trim() };
+        if (resolvedMediaType === 'document' && fileName) mediaObj.filename = String(fileName);
+
+        if (templateName && (resolvedMediaType === 'document' || resolvedMediaType === 'image' || resolvedMediaType === 'video')) {
+          const components: any[] = [
+            { type: 'header', parameters: [{ type: resolvedMediaType, [resolvedMediaType]: mediaObj }] },
+          ];
+          if (caption) {
+            components.push({ type: 'body', parameters: [{ type: 'text', text: String(caption).slice(0, 1000) }] });
+          }
+          payload = {
+            messaging_product: 'whatsapp',
+            to: phone,
+            type: 'template',
+            template: {
+              name: String(templateName).trim(),
+              language: { code: String(templateLanguage || 'en') },
+              components,
+            },
+          };
+        } else {
+          if (caption && resolvedMediaType !== 'audio') mediaObj.caption = String(caption).slice(0, 1024);
+          payload = {
+            messaging_product: 'whatsapp',
+            to: phone,
+            type: resolvedMediaType,
+            [resolvedMediaType]: mediaObj,
+          };
+        }
+      } else {
+        payload = {
+          messaging_product: 'whatsapp',
+          to: phone,
+          type: 'text',
+          text: { preview_url: true, body: finalMessageText.slice(0, 4096) },
+        };
+      }
+
+      const waRes = await fetch(
+        `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const waJson = await waRes.json().catch(() => ({})) as any;
+      if (!waRes.ok) {
+        const errCode = waJson?.error?.code;
+        const errMsg  = waJson?.error?.message || JSON.stringify(waJson);
+        if (errCode === 131047) {
+          throw new Error('Meta #131047: 24-hour reply window closed for this user (send a template first or have the user reply/complete today\'s Flow).');
+        }
+        throw new Error(errMsg);
+      }
+      return String(waJson?.messages?.[0]?.id || 'sent');
+    };
+
+    const settled = await Promise.allSettled(recipients.map(u => sendToPhone(u.phone)));
+    let sent = 0;
+    let failed = 0;
+    const debugResults: any[] = [];
+
+    settled.forEach((result, idx) => {
+      const u = recipients[idx];
+      if (result.status === 'fulfilled') {
+        sent++;
+        debugResults.push({ id: u.id, name: u.name, phone: u.phone, status: 'sent', messageId: result.value });
+      } else {
+        failed++;
+        debugResults.push({ id: u.id, name: u.name, phone: u.phone, status: 'failed', error: result.reason?.message });
+      }
+    });
+
+    return res.json({
+      success: sent > 0,
+      targetLabel,
+      contentType,
+      mediaId: uploadedMediaId || undefined,
+      sent,
+      failed,
+      total: recipients.length,
+      results: debugResults,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
