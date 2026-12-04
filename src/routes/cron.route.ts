@@ -118,14 +118,21 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
   let messageTemplates: any = null;
   let flows: any = null;
   let flowAssets: any[] = [];
+  let configuredFlowDetails: any = null;
   if (realWabaId && realWabaId !== '987654321098765') {
     [wabaData, wabaSubsData, messageTemplates, flows] = await Promise.all([
       gql(`https://graph.facebook.com/v19.0/${realWabaId}?fields=id,name,currency,timezone_id,message_template_namespace`),
       gql(`https://graph.facebook.com/v19.0/${realWabaId}/subscribed_apps`),
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}/message_templates?fields=id,name,status,language,category,components`),
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}/flows?fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`),
+      gql(`https://graph.facebook.com/v19.0/${realWabaId}/message_templates?limit=100&fields=id,name,status,language,category,components`),
+      gql(`https://graph.facebook.com/v19.0/${realWabaId}/flows?limit=100&fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`),
     ]);
-    for (const fl of flows?.data || []) {
+    const flowList: any[] = [...(flows?.data || [])];
+    const cfgFlowId = process.env.WHATSAPP_FLOW_ID;
+    if (cfgFlowId && !flowList.some((f: any) => f.id === cfgFlowId)) {
+      configuredFlowDetails = await gql(`https://graph.facebook.com/v19.0/${cfgFlowId}?fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`);
+      if (configuredFlowDetails?.id) flowList.push(configuredFlowDetails);
+    }
+    for (const fl of flowList) {
       const assets = await gql(`https://graph.facebook.com/v19.0/${fl.id}/assets`);
       const items: any[] = [];
       for (const a of assets?.data || []) {
@@ -153,6 +160,7 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     wabaSubscribedApps: wabaSubsData,
     messageTemplates,
     flows,
+    configuredFlowDetails,
     flowAssets,
   });
 });
