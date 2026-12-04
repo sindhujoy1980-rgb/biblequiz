@@ -71,9 +71,9 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     catch (e: any) { return { fetchError: e.message }; }
   };
 
-  // 1. Phone number details + nested WABA
+  // 1. Phone number details (only valid fields on WhatsAppBusinessAccountPhoneNumber)
   const phoneData = await gql(
-    `https://graph.facebook.com/v19.0/${phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status,platform_type,name_status,whatsapp_business_account{id,name}`
+    `https://graph.facebook.com/v19.0/${phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status,platform_type,name_status`
   ) as any;
 
   // 2. Token debug
@@ -81,30 +81,41 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     `https://graph.facebook.com/debug_token?input_token=${accessToken}&access_token=${accessToken}`
   ) as any;
 
-  // 3. Try /me/businesses (works for some token types)
+  // 3. Try /me/businesses with owned/client WABAs
   const meBusinesses = await gql(
-    `https://graph.facebook.com/v19.0/me/businesses?fields=id,name,whatsapp_business_accounts{id,name}`
+    `https://graph.facebook.com/v19.0/me/businesses?fields=id,name,owned_whatsapp_business_accounts{id,name},client_whatsapp_business_accounts{id,name}`
   ) as any;
 
-  // 4. Query WABAs via known business_id
-  const bizWabas = await gql(
-    `https://graph.facebook.com/v19.0/${BUSINESS_ID}/whatsapp_business_accounts?fields=id,name`
-  ) as any;
+  // 4. Query WABAs via known business_id (correct edge names: owned/client)
+  const [bizOwnedWabas, bizClientWabas] = await Promise.all([
+    gql(`https://graph.facebook.com/v19.0/${BUSINESS_ID}/owned_whatsapp_business_accounts?fields=id,name`),
+    gql(`https://graph.facebook.com/v19.0/${BUSINESS_ID}/client_whatsapp_business_accounts?fields=id,name`),
+  ]) as any[];
 
-  // Discover real WABA ID: phone node → business WABAs → me/businesses → env
-  let realWabaId = phoneData?.whatsapp_business_account?.id;
-  if (!realWabaId || realWabaId === '987654321098765') {
-    realWabaId = bizWabas?.data?.[0]?.id;
+  // Collect candidate WABAs so we find whichever owns phoneNumberId / bible_quiz_with_readings
+  const candidateWabaIds = Array.from(new Set([
+    wabaIdEnv,
+    ...(bizOwnedWabas?.data || []).map((w: any) => w.id),
+    ...(bizClientWabas?.data || []).map((w: any) => w.id),
+    ...((meBusinesses?.data || []).flatMap((b: any) => [
+      ...(b.owned_whatsapp_business_accounts?.data || []).map((w: any) => w.id),
+      ...(b.client_whatsapp_business_accounts?.data || []).map((w: any) => w.id),
+    ])),
+  ].filter((id: any) => id && id !== '987654321098765')));
+
+  let realWabaId = candidateWabaIds[0] || wabaIdEnv;
+  const allWabasSummary: any[] = [];
+  for (const wid of candidateWabaIds) {
+    const [wInfo, wPhones, wTpls, wFlows] = await Promise.all([
+      gql(`https://graph.facebook.com/v19.0/${wid}?fields=id,name,currency,timezone_id,message_template_namespace`),
+      gql(`https://graph.facebook.com/v19.0/${wid}/phone_numbers?fields=id,display_phone_number,verified_name`),
+      gql(`https://graph.facebook.com/v19.0/${wid}/message_templates?limit=100&fields=id,name,status,language,category,components`),
+      gql(`https://graph.facebook.com/v19.0/${wid}/flows?limit=100&fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`),
+    ]);
+    const hasConfiguredPhone = (wPhones?.data || []).some((p: any) => String(p.id) === String(phoneNumberId));
+    if (hasConfiguredPhone) realWabaId = wid;
+    allWabasSummary.push({ wid, hasConfiguredPhone, wInfo, wPhones, wTpls, wFlows });
   }
-  if (!realWabaId || realWabaId === '987654321098765') {
-    for (const biz of (meBusinesses?.data || [])) {
-      for (const waba of (biz.whatsapp_business_accounts?.data || [])) {
-        if (waba.id) { realWabaId = waba.id; break; }
-      }
-      if (realWabaId) break;
-    }
-  }
-  if (!realWabaId) realWabaId = wabaIdEnv;
 
   // 4. App subscriptions (shows what fields the app is subscribed to)
   const appId = tokenDebug?.data?.app_id || tokenDebug?.app_id;
@@ -113,19 +124,15 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
   ) : null;
 
   // 5. WABA data (if ID found)
-  let wabaData: any = null;
+  const matched = allWabasSummary.find(w => w.wid === realWabaId) || allWabasSummary[0];
+  const wabaData: any = matched?.wInfo || null;
+  const messageTemplates: any = matched?.wTpls || null;
+  const flows: any = matched?.wFlows || null;
   let wabaSubsData: any = null;
-  let messageTemplates: any = null;
-  let flows: any = null;
-  let flowAssets: any[] = [];
+  const flowAssets: any[] = [];
   let configuredFlowDetails: any = null;
   if (realWabaId && realWabaId !== '987654321098765') {
-    [wabaData, wabaSubsData, messageTemplates, flows] = await Promise.all([
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}?fields=id,name,currency,timezone_id,message_template_namespace`),
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}/subscribed_apps`),
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}/message_templates?limit=100&fields=id,name,status,language,category,components`),
-      gql(`https://graph.facebook.com/v19.0/${realWabaId}/flows?limit=100&fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`),
-    ]);
+    wabaSubsData = await gql(`https://graph.facebook.com/v19.0/${realWabaId}/subscribed_apps`);
     const flowList: any[] = [...(flows?.data || [])];
     const cfgFlowId = process.env.WHATSAPP_FLOW_ID;
     if (cfgFlowId && !flowList.some((f: any) => f.id === cfgFlowId)) {
@@ -152,8 +159,12 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     configuredFlowId: process.env.WHATSAPP_FLOW_ID || null,
     configuredTemplateName: process.env.WHATSAPP_TEMPLATE_NAME || 'bible_quiz_with_readings',
     discoveredWabaId: realWabaId,
+    candidateWabaIds,
     phoneDetails: phoneData,
-    bizWabas,
+    meBusinesses,
+    bizOwnedWabas,
+    bizClientWabas,
+    allWabasSummary,
     tokenDebug: tokenDebug?.data || tokenDebug,
     appSubscriptions: appSubs,
     wabaData,
