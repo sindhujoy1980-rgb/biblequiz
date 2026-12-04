@@ -115,16 +115,35 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
   // 5. WABA data (if ID found)
   let wabaData: any = null;
   let wabaSubsData: any = null;
+  let messageTemplates: any = null;
+  let flows: any = null;
+  let flowAssets: any[] = [];
   if (realWabaId && realWabaId !== '987654321098765') {
-    [wabaData, wabaSubsData] = await Promise.all([
+    [wabaData, wabaSubsData, messageTemplates, flows] = await Promise.all([
       gql(`https://graph.facebook.com/v19.0/${realWabaId}?fields=id,name,currency,timezone_id,message_template_namespace`),
       gql(`https://graph.facebook.com/v19.0/${realWabaId}/subscribed_apps`),
+      gql(`https://graph.facebook.com/v19.0/${realWabaId}/message_templates?fields=id,name,status,language,category,components`),
+      gql(`https://graph.facebook.com/v19.0/${realWabaId}/flows?fields=id,name,status,categories,endpoint_uri,json_version,validation_errors`),
     ]);
+    for (const fl of flows?.data || []) {
+      const assets = await gql(`https://graph.facebook.com/v19.0/${fl.id}/assets`);
+      const items: any[] = [];
+      for (const a of assets?.data || []) {
+        let content: string | null = null;
+        if (a.download_url) {
+          try { content = await (await fetch(a.download_url)).text(); } catch {}
+        }
+        items.push({ name: a.name, asset_type: a.asset_type, content });
+      }
+      flowAssets.push({ flowId: fl.id, flowName: fl.name, assets: items });
+    }
   }
 
   return res.json({
     phoneNumberId,
     configuredWabaId: wabaIdEnv,
+    configuredFlowId: process.env.WHATSAPP_FLOW_ID || null,
+    configuredTemplateName: process.env.WHATSAPP_TEMPLATE_NAME || 'bible_quiz_with_readings',
     discoveredWabaId: realWabaId,
     phoneDetails: phoneData,
     bizWabas,
@@ -132,6 +151,9 @@ router.get('/whatsapp-diag', async (_req: Request, res: Response) => {
     appSubscriptions: appSubs,
     wabaData,
     wabaSubscribedApps: wabaSubsData,
+    messageTemplates,
+    flows,
+    flowAssets,
   });
 });
 
