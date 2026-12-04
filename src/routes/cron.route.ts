@@ -6,10 +6,18 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import {
   cleanupExpiredQuestions,
+  ensureMultilingualCatholicReading,
   generateDailyPackage,
   saveDailyReading,
   saveQuestions,
 } from '../services/questionGenerator';
+import { truncateCleanly } from '../services/catholicBible';
+import {
+  CLEAN_TEMPLATE_NAME,
+  discoverProductionWabaId,
+  getStoredMetaConfig,
+  setupMeta1QFlowAndTemplate,
+} from '../services/metaFlowSetup';
 import { getTodayIST, getTomorrowIST } from '../utils/date';
 
 const router = Router();
@@ -365,7 +373,7 @@ router.post('/generate-questions', async (_req: Request, res: Response) => {
     await saveQuestions(pkg.questions, quizDate, pkg.reading);
     return res.json({
       success: true,
-      message: `✅ Generated ${pkg.questions.length} question(s) + Gospel reflection for ${quizDate}`,
+      message: `✅ Generated ${pkg.questions.length} Catholic Gospel question for ${quizDate}`,
       quizDate,
       count: pkg.questions.length,
       deletedOld,
@@ -377,7 +385,7 @@ router.post('/generate-questions', async (_req: Request, res: Response) => {
 });
 
 // ── POST /api/cron/generate-today ────────────────────────────
-// Generates questions + daily Gospel reading/reflections for TODAY (or custom quizDate).
+// Generates 1 Catholic Gospel question + multilingual Gospel passage for TODAY (NO reflection).
 router.post('/generate-today', async (req: Request, res: Response) => {
   try {
     const today = getTodayIST();
@@ -400,34 +408,37 @@ router.post('/generate-today', async (req: Request, res: Response) => {
     const pkg = await generateDailyPackage(quizDate);
     await saveDailyReading(pkg.reading, quizDate);
 
-    if (existingSlots.length >= 3) {
+    if (existingSlots.includes(1)) {
       return res.json({
         success: true,
-        message: `All 3 questions already exist for ${quizDate} (refreshed reading & reflection)`,
+        message: `Catholic Gospel question already exists for ${quizDate} (refreshed NRSVCE & Hindi Catholic passage)`,
         quizDate,
         existingSlots,
         gospelRef: pkg.reading.gospel_ref,
       });
     }
 
-    const toSave = pkg.questions.filter((q: any) => !existingSlots.includes(q.slot));
-    if (toSave.length === 0) {
-      return res.json({
-        success: true,
-        message: `Nothing new to save for ${quizDate}`,
-        quizDate,
-        existingSlots,
-      });
-    }
-    await saveQuestions(toSave, quizDate, pkg.reading);
+    await saveQuestions(pkg.questions, quizDate, pkg.reading);
     return res.json({
       success: true,
-      message: `✅ Generated ${toSave.length} new question(s) + Gospel reflection for ${quizDate}`,
+      message: `✅ Generated 1 Catholic Gospel question + multilingual reading for ${quizDate}`,
       quizDate,
-      savedSlots: toSave.map((q: any) => q.slot),
+      savedSlots: [1],
       skippedSlots: existingSlots,
       gospelRef: pkg.reading.gospel_ref,
     });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── POST /api/cron/setup-meta-quiz ───────────────────────────
+// Creates & publishes the 1-question Catholic multilingual WhatsApp Flow + clean template.
+router.post('/setup-meta-quiz', async (req: Request, res: Response) => {
+  try {
+    const forceNewFlow = Boolean(req.body?.forceNewFlow);
+    const out = await setupMeta1QFlowAndTemplate({ forceNewFlow });
+    return res.json({ success: true, ...out });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -494,68 +505,6 @@ async function getDeliveredUsersMap(
   }
 
   return map;
-}
-
-async function ensureDailyReadingWithReflections(quizDate: string) {
-  const { data: readings } = await supabase
-    .from('daily_readings')
-    .select('liturgical_day, gospel, gospel_ref, gospel_text, gospel_theme, reflection_hi, reflection_en')
-    .eq('reading_date', quizDate)
-    .maybeSingle();
-
-  if (readings?.gospel_text && (readings?.reflection_en || readings?.reflection_hi)) {
-    return readings;
-  }
-
-  // Fallback reflection backfill from approved questions or Gemini if reflection columns are blank
-  const { data: qs } = await supabase
-    .from('questions')
-    .select('verse_reference, english_question, explanation, liturgical_day')
-    .eq('quiz_date', quizDate)
-    .eq('status', 'approved')
-    .order('slot', { ascending: true });
-
-  const firstQ = qs?.[0];
-  let generatedRefEn = readings?.reflection_en || readings?.gospel_theme || '';
-  let generatedRefHi = readings?.reflection_hi || firstQ?.explanation || '';
-
-  if ((!readings?.reflection_en || !readings?.reflection_hi) && process.env.GEMINI_API_KEY && (readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference)) {
-    try {
-      const { GoogleGenerativeAI } = await import('@google/generative-ai');
-      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-      const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-2.0-flash' });
-      const refLabel = readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference;
-      const excerpt = (readings?.gospel_text || '').slice(0, 1200);
-      const res = await model.generateContent(
-        `Write a concise 2-sentence Catholic daily spiritual reflection on ${refLabel}${excerpt ? ` (${excerpt})` : ''}.\nReturn ONLY valid JSON: {"reflection_hi":"...Hindi Devanagari...","reflection_en":"...English..."}`
-      );
-      const raw = res.response.text().trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
-      const parsed = JSON.parse(raw);
-      if (parsed.reflection_en) generatedRefEn = parsed.reflection_en;
-      if (parsed.reflection_hi) generatedRefHi = parsed.reflection_hi;
-    } catch {
-      // Keep non-AI fallback cleanly
-    }
-  }
-
-  if (readings || firstQ) {
-    const updated = {
-      reading_date:   quizDate,
-      liturgical_day: readings?.liturgical_day || firstQ?.liturgical_day || 'Catholic Daily Mass',
-      gospel:         readings?.gospel || readings?.gospel_ref || firstQ?.verse_reference || '',
-      gospel_ref:     readings?.gospel_ref || readings?.gospel || firstQ?.verse_reference || '',
-      gospel_text:    readings?.gospel_text || '',
-      gospel_theme:   readings?.gospel_theme || '',
-      reflection_hi:  generatedRefHi,
-      reflection_en:  generatedRefEn,
-    };
-    if (updated.gospel_ref) {
-      await supabase.from('daily_readings').upsert(updated, { onConflict: 'reading_date' });
-    }
-    return updated;
-  }
-
-  return readings;
 }
 
 // ── POST /api/cron/send-quiz ──────────────────────────────────
@@ -663,8 +612,8 @@ router.post('/send-quiz', async (req: Request, res: Response) => {
       });
     }
 
-    // Ensure today's reading + reflections are populated before sending
-    await ensureDailyReadingWithReflections(today);
+    // Ensure today's Catholic Gospel (EN NRSVCE + HI Catholic + Transliteration) is ready
+    await ensureMultilingualCatholicReading(today);
 
     const results = await Promise.allSettled(eligibleUsers.map(u => sendQuizMessage(u.phone, u.name, today)));
     let sent = 0, failed = 0;
@@ -710,8 +659,8 @@ router.post('/send-quiz', async (req: Request, res: Response) => {
 });
 
 // ── POST /api/cron/send-group-content ────────────────────────
-// Send files (document/image/audio/video), Gospel reading + reflection, or text
-// to a Custom Group, selected users, or all active users.
+// Send files (document/image/audio/video), Catholic Gospel reading, or text
+// to a Custom Group, selected users, all active users, or a configured Group Bridge webhook.
 router.post('/send-group-content', async (req: Request, res: Response) => {
   try {
     const isManualSend = req.headers['x-manual-send'] === 'true' && req.body?.manual === true;
@@ -732,7 +681,7 @@ router.post('/send-group-content', async (req: Request, res: Response) => {
       targetType = 'group',
       groupId = '',
       userIds = [],
-      contentType = 'reading_reflection',
+      contentType = 'reading',
       text = '',
       caption = '',
       mediaType = 'document',
@@ -754,6 +703,55 @@ router.post('/send-group-content', async (req: Request, res: Response) => {
 
     let recipients = users;
     let targetLabel = 'All active users';
+
+    if (targetType === 'group_bridge') {
+      const { data: bridgeRow } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'whatsapp_group_bridge')
+        .maybeSingle();
+      let bridgeCfg: { enabled?: boolean; webhookUrl?: string; groupJid?: string; secret?: string } = {};
+      if (typeof bridgeRow?.value === 'string' && bridgeRow.value.trim()) {
+        try { bridgeCfg = JSON.parse(bridgeRow.value); } catch {}
+      }
+      if (!bridgeCfg?.webhookUrl) {
+        return res.status(400).json({
+          success: false,
+          error: 'No WhatsApp Group Bridge Webhook configured in Settings. Use "Share to WhatsApp Group" / "Copy" or configure a group bridge webhook in Settings.',
+        });
+      }
+      const bridgeBodyText = String(text || caption || '').trim();
+      const bRes = await fetch(bridgeCfg.webhookUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(bridgeCfg.secret ? { 'x-webhook-secret': bridgeCfg.secret, Authorization: `Bearer ${bridgeCfg.secret}` } : {}),
+        },
+        body: JSON.stringify({
+          groupId: bridgeCfg.groupJid || '',
+          to: bridgeCfg.groupJid || '',
+          message: bridgeBodyText,
+          text: bridgeBodyText,
+          contentType,
+          mediaUrl: mediaUrl || undefined,
+          fileName: fileName || undefined,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const bJson = await bRes.json().catch(() => ({}));
+      if (!bRes.ok) {
+        return res.status(502).json({ success: false, error: `Group bridge returned ${bRes.status}: ${JSON.stringify(bJson)}` });
+      }
+      return res.json({
+        success: true,
+        targetLabel: bridgeCfg.groupJid || 'Common WhatsApp Group Bridge',
+        contentType,
+        sent: 1,
+        failed: 0,
+        total: 1,
+        results: [{ id: 'bridge', name: 'WhatsApp Group Bridge', phone: bridgeCfg.groupJid || 'group', status: 'sent', response: bJson }],
+      });
+    }
 
     if (targetType === 'group') {
       if (!groupId) return res.status(400).json({ success: false, error: 'groupId is required' });
@@ -817,21 +815,22 @@ router.post('/send-group-content', async (req: Request, res: Response) => {
     }
 
     let finalMessageText = String(text || '').trim();
-    if (contentType === 'reading_reflection' && !finalMessageText) {
+    if ((contentType === 'reading' || contentType === 'reading_reflection') && !finalMessageText) {
       const today = getTodayIST();
-      const readings = await ensureDailyReadingWithReflections(today);
-      const gospelRef = readings?.gospel_ref || readings?.gospel || "Today's Gospel";
+      const readings = await ensureMultilingualCatholicReading(today);
+      const gospelRef = readings?.gospel_ref || "Today's Gospel";
+      const gospelRefHi = readings?.gospel_ref_hi || '';
       const parts = [
         `✝️ *${readings?.liturgical_day || 'Catholic Daily Mass'}* (${today})`,
-        `📖 *Gospel: ${gospelRef}*`,
-        readings?.gospel_text ? `\n${readings.gospel_text}` : '',
-        readings?.reflection_hi ? `\n🙏 *चिंतन (Reflection):*\n${readings.reflection_hi}` : '',
-        readings?.reflection_en ? `\n💡 *Reflection (EN):*\n${readings.reflection_en}` : '',
+        `📖 *Gospel:* ${gospelRef}${gospelRefHi ? ` / ${gospelRefHi}` : ''}`,
+        readings?.gospel_text_hi ? `\n*हिन्दी (Catholic Bible):*\n${readings.gospel_text_hi}` : '',
+        readings?.gospel_text_roman ? `\n*Hindi Transliteration:*\n${readings.gospel_text_roman}` : '',
+        readings?.gospel_text_en ? `\n*English (NRSVCE):*\n${readings.gospel_text_en}` : '',
       ].filter(Boolean);
       finalMessageText = parts.join('\n').trim();
     }
 
-    if ((contentType === 'text' || contentType === 'reading_reflection') && !finalMessageText) {
+    if ((contentType === 'text' || contentType === 'reading' || contentType === 'reading_reflection') && !finalMessageText) {
       return res.status(400).json({ success: false, error: 'Message content cannot be empty.' });
     }
 
@@ -930,66 +929,192 @@ router.post('/send-group-content', async (req: Request, res: Response) => {
   }
 });
 
+async function resolveActiveMeta1QConfig(): Promise<{
+  wabaId: string;
+  flowId: string;
+  templateName: string;
+  templateApproved: boolean;
+  templateLanguage: string;
+}> {
+  let cfg = await getStoredMetaConfig();
+  if (!cfg || cfg.flowStatus !== 'PUBLISHED') {
+    const setupRes = await setupMeta1QFlowAndTemplate();
+    cfg = setupRes.config;
+  } else if (cfg.templateStatus !== 'APPROVED' && process.env.WHATSAPP_ACCESS_TOKEN) {
+    try {
+      const wabaId = cfg.wabaId || (await discoverProductionWabaId());
+      const tplRes = await fetch(
+        `https://graph.facebook.com/v19.0/${wabaId}/message_templates?name=${CLEAN_TEMPLATE_NAME}&fields=status,language`,
+        { headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}` }, signal: AbortSignal.timeout(5000) }
+      );
+      const tplJson = await tplRes.json() as any;
+      const tpl = (tplJson?.data || [])[0];
+      if (tpl?.status && tpl.status !== cfg.templateStatus) {
+        cfg = { ...cfg, templateStatus: tpl.status, templateLanguage: tpl.language || 'en', updatedAt: new Date().toISOString() };
+        await supabase.from('app_settings').upsert({
+          key: 'meta_quiz_config',
+          value: JSON.stringify(cfg),
+          updated_at: cfg.updatedAt,
+        }, { onConflict: 'key' });
+      }
+    } catch {}
+  }
+
+  return {
+    wabaId: cfg.wabaId,
+    flowId: cfg.flowId,
+    templateName: cfg.templateName || CLEAN_TEMPLATE_NAME,
+    templateApproved: cfg.templateStatus === 'APPROVED',
+    templateLanguage: cfg.templateLanguage || 'en',
+  };
+}
+
 async function sendQuizMessage(phone: string, name: string, quizDate: string): Promise<string> {
   const jwt = await import('jsonwebtoken');
-  const flowToken = jwt.default.sign({ phone }, process.env.JWT_SECRET!, { expiresIn: '24h' });
-  const { data: readings } = await supabase
-    .from('daily_readings')
-    .select('liturgical_day, gospel, gospel_ref, gospel_text, gospel_theme, reflection_hi, reflection_en')
-    .eq('reading_date', quizDate)
-    .maybeSingle();
+  const flowToken = jwt.default.sign({ phone, qMode: '1q' }, process.env.JWT_SECRET!, { expiresIn: '24h' });
+
+  const [readings, metaCfg] = await Promise.all([
+    ensureMultilingualCatholicReading(quizDate),
+    resolveActiveMeta1QConfig(),
+  ]);
+
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID!;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN!;
   const firstName = (name || 'Friend').split(' ')[0].slice(0, 40);
-  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'bible_quiz_with_readings';
   const dateFormatted = new Date(`${quizDate}T12:00:00Z`).toLocaleDateString('en-IN', {
     day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata',
   });
-  const clean = (s: string) => s.replace(/[\n\r\t]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const liturgicalDay = clean(readings?.liturgical_day || 'Catholic Daily Mass').slice(0, 70);
-  const gospelRef = clean(readings?.gospel_ref || readings?.gospel || '');
-  const gospelTheme = clean(readings?.gospel_theme || '');
-  // Keep slot 2 focused on today's Gospel (staying well inside Meta's 1,024-char total body cap)
-  const gospelFocus = clean(
-    gospelTheme || (gospelRef ? `Daily Gospel: ${gospelRef}` : 'Daily Gospel Quiz')
-  ).slice(0, 120);
-  const gospel = gospelRef
-    ? clean(`${gospelRef}${readings?.gospel_text ? ' — ' + readings.gospel_text : ''}`).slice(0, 280)
-    : 'Today\'s Gospel reading';
-  const reflection = clean(
-    readings?.reflection_en || readings?.reflection_hi || readings?.gospel_theme || "Reflect on today's Gospel."
-  ).slice(0, 260);
-  const response = await fetch(
-    `https://graph.facebook.com/v19.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({
-        messaging_product: 'whatsapp', to: phone, type: 'template',
-        template: {
-          name: templateName, language: { code: 'en' },
-          components: [
-            { type: 'header', parameters: [{ type: 'text', text: `📖 Bible Quiz Daily — ${dateFormatted}` }] },
-            { type: 'body', parameters: [
-              { type: 'text', text: liturgicalDay },
-              { type: 'text', text: gospelFocus },
-              { type: 'text', text: gospel },
-              { type: 'text', text: reflection },
-              { type: 'text', text: firstName },
-            ]},
-            { type: 'button', sub_type: 'flow', index: '0', parameters: [
-              { type: 'action', action: { flow_token: flowToken } },
-            ]},
-          ],
-        },
-      }),
+
+  const clean = (s: string) => String(s || '').replace(/[\n\r\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const liturgicalDay = clean(readings?.liturgical_day || 'Catholic Daily Mass').slice(0, 80);
+  const gospelRef = clean(readings?.gospel_ref || "Today's Gospel");
+  const gospelRefFull = clean(`${gospelRef}${readings?.gospel_ref_hi ? ` (${readings.gospel_ref_hi})` : ''}`).slice(0, 90);
+
+  const enPassageFull = readings?.gospel_text_en || gospelRef;
+  const hiPassageFull = readings?.gospel_text_hi || readings?.gospel_ref_hi || gospelRef;
+  const romanPassageFull = readings?.gospel_text_roman || readings?.gospel_ref_roman || '';
+
+  // 1. If our clean no-reflection template is APPROVED on Meta, send it!
+  if (metaCfg.templateApproved) {
+    const enSnippet = truncateCleanly(clean(enPassageFull), 235);
+    const hiSnippet = truncateCleanly(clean(hiPassageFull), 235);
+    const romanSnippet = truncateCleanly(clean(romanPassageFull || hiSnippet), 235);
+
+    const response = await fetch(
+      `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: phone,
+          type: 'template',
+          template: {
+            name: metaCfg.templateName,
+            language: { code: metaCfg.templateLanguage || 'en' },
+            components: [
+              { type: 'header', parameters: [{ type: 'text', text: dateFormatted }] },
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: liturgicalDay },
+                  { type: 'text', text: gospelRefFull },
+                  { type: 'text', text: enSnippet || gospelRef },
+                  { type: 'text', text: hiSnippet || gospelRefFull },
+                  { type: 'text', text: romanSnippet || gospelRefFull },
+                  { type: 'text', text: firstName },
+                ],
+              },
+              {
+                type: 'button',
+                sub_type: 'flow',
+                index: '0',
+                parameters: [{ type: 'action', action: { flow_token: flowToken } }],
+              },
+            ],
+          },
+        }),
+      }
+    );
+    if (!response.ok) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(JSON.stringify(errBody));
     }
-  );
-  if (!response.ok) {
-    const errBody = await response.json().catch(() => ({}));
+    const result = await response.json() as any;
+    return String(result?.messages?.[0]?.id || 'sent');
+  }
+
+  // 2. Fallback while template is pending Meta review: try free-form full passage + interactive 1Q Flow (works inside 24h window)
+  const fullChatMsg = [
+    `📖 *Bible Quiz Daily — ${dateFormatted}*`,
+    `✝️ ${liturgicalDay}`,
+    `📖 *Gospel:* ${gospelRefFull}`,
+    '',
+    `*हिन्दी (Catholic Bible):*`,
+    truncateCleanly(hiPassageFull, 1100),
+    '',
+    `*Hindi Transliteration:*`,
+    truncateCleanly(romanPassageFull || hiPassageFull, 1100),
+    '',
+    `*English (NRSVCE):*`,
+    truncateCleanly(enPassageFull, 1100),
+  ].join('\n').slice(0, 4096);
+
+  const textRes = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'text',
+      text: { body: fullChatMsg },
+    }),
+  });
+  if (!textRes.ok) {
+    const errJson = await textRes.json().catch(() => ({})) as any;
+    if (errJson?.error?.code === 131047) {
+      throw new Error(
+        `Meta template "${metaCfg.templateName}" is still pending Meta approval (~1-5 min) and the 24h reply window is closed for ${phone}. Please retry shortly once Meta approves the template.`
+      );
+    }
+    throw new Error(JSON.stringify(errJson));
+  }
+
+  const flowRes = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'interactive',
+      interactive: {
+        type: 'flow',
+        header: { type: 'text', text: `📖 ${gospelRef}` },
+        body: { text: `नमस्ते ${firstName}! 🙏\nTap below to answer today's 1 Gospel question (Hindi + Transliteration + English).` },
+        footer: { text: 'Catholic Bible Quiz Daily' },
+        action: {
+          name: 'flow',
+          parameters: {
+            flow_message_version: '3',
+            flow_token: flowToken,
+            flow_id: metaCfg.flowId,
+            flow_cta: 'Start Quiz / शुरू करें',
+            flow_action: 'navigate',
+            flow_action_payload: { screen: 'WELCOME' },
+          },
+        },
+      },
+    }),
+  });
+  if (!flowRes.ok) {
+    const errBody = await flowRes.json().catch(() => ({}));
     throw new Error(JSON.stringify(errBody));
   }
-  const result = await response.json() as any;
-  return result?.messages?.[0]?.id;
+  const flowJson = await flowRes.json() as any;
+  return String(flowJson?.messages?.[0]?.id || 'sent');
 }
 
 export default router;
